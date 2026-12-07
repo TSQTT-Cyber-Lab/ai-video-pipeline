@@ -1,0 +1,20 @@
+[project]
+name = "01-backend-ai"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "edge-tts>=7.4.2",
+    "fastapi>=0.165.2",
+    "faster-whisper>=1.2.1",
+    "onnxruntime-gpu>=1.32.0",
+    "opencv-python-headless>=5.1.0.95",
+    "pillow>=13.0.0",
+    "pydantic>=2.14.4",
+    "python-multipart>=0.0.34",
+    "rembg>=2.0.89",
+    "requests>=2.34.2",
+    "soundfile>=0.14.0",
+    "uvicorn>=0.55.0",
+]

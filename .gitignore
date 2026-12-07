@@ -1,0 +1,22 @@
+# Môi trường ảo & Thư viện
+.venv/
+venv/
+__pycache__/
+*.pyc
+node_modules/
+dist/
+
+# Model AI & Dữ liệu nặng (không commit lên GitHub)
+ComfyUI/models/
+ComfyUI/output/
+ComfyUI/input/
+ComfyUI/temp/
+workspace/*/assets/
+workspace/*/output/
+03-video-engine/public/assets/
+03-video-engine/out/
+
+# File hệ thống
+.DS_Store
+Thumbs.db
+*.log
