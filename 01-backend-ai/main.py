@@ -5,6 +5,7 @@ import time
 import uuid
 import shutil
 import base64
+import asyncio
 import subprocess
 from io import BytesIO
 from pathlib import Path
@@ -14,6 +15,7 @@ import cv2
 import numpy as np
 import requests
 import soundfile as sf
+import edge_tts
 from PIL import Image
 from rembg import remove as rembg_remove
 from fastapi import FastAPI, HTTPException, Body, UploadFile, File, Form
@@ -44,12 +46,76 @@ app.mount("/files", StaticFiles(directory=str(WORKSPACE_DIR)), name="files")
 _whisper_model = None
 _tts_engine = None
 
+# Khuôn mẫu ComfyUI API mặc định (tự khởi tạo nếu thiếu file workflow_api.json)
+DEFAULT_COMFY_WORKFLOW = {
+    "3": {
+        "inputs": {
+            "seed": 42,
+            "steps": 4,
+            "cfg": 1.0,
+            "sampler_name": "euler",
+            "scheduler": "simple",
+            "denoise": 1.0,
+            "model": ["4", 0],
+            "positive": ["6", 0],
+            "negative": ["7", 0],
+            "latent_image": ["5", 0],
+        },
+        "class_type": "KSampler",
+    },
+    "4": {
+        "inputs": {
+            "ckpt_name": "flux1-schnell-fp8.safetensors"
+        },
+        "class_type": "CheckpointLoaderSimple",
+    },
+    "5": {
+        "inputs": {
+            "width": 1280,
+            "height": 720,
+            "batch_size": 1,
+        },
+        "class_type": "EmptyLatentImage",
+    },
+    "6": {
+        "inputs": {
+            "text": "PROMPT_PLACEHOLDER",
+            "clip": ["4", 1],
+        },
+        "class_type": "CLIPTextEncode",
+    },
+    "7": {
+        "inputs": {
+            "text": "blurry, low quality, text, watermark, deformed hands, extra fingers",
+            "clip": ["4", 1],
+        },
+        "class_type": "CLIPTextEncode",
+    },
+    "8": {
+        "inputs": {
+            "samples": ["3", 0],
+            "vae": ["4", 2],
+        },
+        "class_type": "VAEDecode",
+    },
+    "9": {
+        "inputs": {
+            "filename_prefix": "ai_video_scene",
+            "images": ["8", 0],
+        },
+        "class_type": "SaveImage",
+    },
+}
+
 
 def get_whisper():
     global _whisper_model
     if _whisper_model is None:
         from faster_whisper import WhisperModel
-        _whisper_model = WhisperModel("small", device="cuda", compute_type="float16")
+        try:
+            _whisper_model = WhisperModel("small", device="cuda", compute_type="float16")
+        except Exception:
+            _whisper_model = WhisperModel("small", device="cpu", compute_type="int8")
     return _whisper_model
 
 
@@ -190,8 +256,22 @@ def save_storyboard(project_name: str, data: dict = Body(...)):
 
 
 # --- 2. TẠO GIỌNG ĐỌC (TTS) & TÁCH PHỤ ĐỀ (STT) ---
+async def synthesize_with_edge_tts(text: str, out_wav: Path, voice: str = "vi-VN-HoaiMyNeural"):
+    temp_mp3 = out_wav.with_suffix(".mp3")
+    communicate = edge_tts.Communicate(text, voice)
+    await communicate.save(str(temp_mp3))
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", str(temp_mp3), "-ar", "24000", "-ac", "1", str(out_wav)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+    if temp_mp3.exists():
+        temp_mp3.unlink()
+
+
 @app.post("/api/tts")
-def generate_tts(req: TTSRequest):
+async def generate_tts(req: TTSRequest):
     p_dir = get_project_dir(req.project_name)
     sb_path = p_dir / "storyboard.json"
     sb = json.loads(sb_path.read_text(encoding="utf-8"))
@@ -201,17 +281,21 @@ def generate_tts(req: TTSRequest):
     )
     out_wav = p_dir / "assets/audio/voice.wav"
 
-    tts = get_tts()
-    if req.ref_audio_path and os.path.exists(req.ref_audio_path):
-        audio_arr, sr = tts.clone(
-            text=full_text,
-            ref_audio=req.ref_audio_path,
-            ref_text=req.ref_text or "",
-        )
-    else:
-        audio_arr, sr = tts.synthesize(text=full_text, voice=req.voice_id)
+    try:
+        tts = get_tts()
+        if req.ref_audio_path and os.path.exists(req.ref_audio_path):
+            audio_arr, sr = tts.clone(
+                text=full_text,
+                ref_audio=req.ref_audio_path,
+                ref_text=req.ref_text or "",
+            )
+        else:
+            audio_arr, sr = tts.synthesize(text=full_text, voice=req.voice_id)
+        sf.write(str(out_wav), audio_arr, sr)
+    except Exception as e:
+        print(f"[Cảnh báo] VieNeuTTS gặp lỗi ({e}), tự động chuyển sang Edge-TTS...")
+        await synthesize_with_edge_tts(full_text, out_wav)
 
-    sf.write(str(out_wav), audio_arr, sr)
     return {"status": "success", "audio_url": f"/files/{req.project_name}/assets/audio/voice.wav"}
 
 
@@ -263,7 +347,9 @@ def generate_subtitles_and_sync(project_name: str):
 # --- 3. GỌI COMFYUI TẠO ẢNH & HẬU KỲ ---
 def call_comfyui_and_wait(prompt_text: str, width: int, height: int) -> bytes:
     if not WORKFLOW_TEMPLATE_PATH.exists():
-        raise HTTPException(status_code=500, detail="Thiếu file 01-backend-ai/workflow_api.json")
+        WORKFLOW_TEMPLATE_PATH.write_text(
+            json.dumps(DEFAULT_COMFY_WORKFLOW, indent=2), encoding="utf-8"
+        )
 
     wf = json.loads(WORKFLOW_TEMPLATE_PATH.read_text(encoding="utf-8"))
     wf["6"]["inputs"]["text"] = prompt_text
